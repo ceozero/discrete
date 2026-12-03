@@ -370,7 +370,27 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
   }
 
   block_verification_context bvc = boost::value_initialized<block_verification_context>();
-  m_core.handle_incoming_block_blob(asBinaryArray(arg.b.block), bvc, true, false);
+  {
+    BinaryArray blockBlob = asBinaryArray(arg.b.block);
+    Block parsedBlock;
+    if (!fromBinaryArray(parsedBlock, blockBlob)) {
+      bvc.m_verification_failed = true;
+    } else {
+      Crypto::Hash blkHash = NULL_HASH;
+      if (get_block_hash(parsedBlock, blkHash) && m_core.have_block(blkHash)) {
+        bvc.m_already_exists = true;
+      } else if (m_core.supportsBlockPowPrevalidation()) {
+        PrevalidatedBlockProof proof{};
+        if (m_core.prevalidateBlockProofOfWork(parsedBlock, proof)) {
+          m_core.handle_incoming_block_prevalidated(parsedBlock, proof, bvc, true, false);
+        } else {
+          bvc.m_verification_failed = true;
+        }
+      } else {
+        m_core.handle_incoming_block(parsedBlock, bvc, true, false);
+      }
+    }
+  }
   if (bvc.m_finality_fork) {
     logFinalityFork(context);
   }
@@ -381,10 +401,7 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
   }
   if (bvc.m_added_to_main_chain) {
     ++arg.hop;
-    //TODO: Add here announce protocol usage
-    //relay_post_notify<NOTIFY_NEW_BLOCK>(*m_p2p, arg, &context.m_connection_id);
-    relay_block(arg);
-    // relay_block(arg, context);
+    relay_block_excluding(arg, &context.m_connection_id);
 
     if (bvc.m_switched_to_alt_chain) {
       requestMissingPoolTransactions(context);
@@ -1225,25 +1242,18 @@ int CryptoNoteProtocolHandler::handle_notify_missing_txs(int command,  NOTIFY_MI
 }
 
 void CryptoNoteProtocolHandler::relay_block(NOTIFY_NEW_BLOCK::request& arg) {
-  // generate a lite block request from the received normal block
-  NOTIFY_NEW_LITE_BLOCK::request lite_arg;
-  lite_arg.current_blockchain_height = arg.current_blockchain_height;
-  lite_arg.block = arg.b.block;
-  lite_arg.hop = arg.hop;
+  relay_block_excluding(arg, nullptr);
+}
 
-  // encoding the request for sending the blocks to peers
-  auto buf = LevinProtocol::encode(arg);
-  auto lite_buf = LevinProtocol::encode(lite_arg);
-
-  // logging the msg size to see the difference in payload size
-  logger(Logging::DEBUGGING) << "NOTIFY_NEW_BLOCK - MSG_SIZE = " << buf.size();
-  logger(Logging::DEBUGGING) << "NOTIFY_NEW_LITE_BLOCK - MSG_SIZE = " << lite_buf.size();
-
+void CryptoNoteProtocolHandler::relay_block_excluding(NOTIFY_NEW_BLOCK::request& arg, const boost::uuids::uuid* excludeConnection) {
   std::list<boost::uuids::uuid> liteBlockConnections, normalBlockConnections;
 
-  // sort the peers into their support categories
-  m_p2p->for_each_connection([this, &liteBlockConnections, &normalBlockConnections](
-    const CryptoNoteConnectionContext &ctx, uint64_t peerId) {
+  // Sort peers into their support categories, excluding the source peer that relayed this block.
+  m_p2p->for_each_connection([this, excludeConnection, &liteBlockConnections, &normalBlockConnections](
+    const CryptoNoteConnectionContext &ctx, uint64_t /*peerId*/) {
+    if (excludeConnection != nullptr && ctx.m_connection_id == *excludeConnection) {
+      return;
+    }
     if (ctx.version >= P2P_LITE_BLOCKS_PROPOGATION_VERSION) {
       logger(Logging::DEBUGGING) << ctx << "Peer supports lite-blocks... adding peer to lite block list";
       liteBlockConnections.push_back(ctx.m_connection_id);
@@ -1253,14 +1263,21 @@ void CryptoNoteProtocolHandler::relay_block(NOTIFY_NEW_BLOCK::request& arg) {
     }
   });
 
-  // first send lite blocks as it's faster
+  // Encode each wire format at most once and only when peers of that class exist.
   if (!liteBlockConnections.empty()) {
+    NOTIFY_NEW_LITE_BLOCK::request lite_arg;
+    lite_arg.current_blockchain_height = arg.current_blockchain_height;
+    lite_arg.block = arg.b.block;
+    lite_arg.hop = arg.hop;
+    auto lite_buf = LevinProtocol::encode(lite_arg);
+    logger(Logging::DEBUGGING) << "NOTIFY_NEW_LITE_BLOCK - MSG_SIZE = " << lite_buf.size();
     m_p2p->externalRelayNotifyToList(NOTIFY_NEW_LITE_BLOCK::ID, lite_buf, liteBlockConnections);
   }
 
   if (!normalBlockConnections.empty()) {
     auto buf = LevinProtocol::encode(arg);
-    m_p2p->externalRelayNotifyToAll(NOTIFY_NEW_BLOCK::ID, buf, nullptr);
+    logger(Logging::DEBUGGING) << "NOTIFY_NEW_BLOCK - MSG_SIZE = " << buf.size();
+    m_p2p->externalRelayNotifyToList(NOTIFY_NEW_BLOCK::ID, buf, normalBlockConnections);
   }
 }
 

@@ -491,10 +491,19 @@ bool Core::add_new_tx(const Transaction& tx, const Crypto::Hash& tx_hash, size_t
   return m_mempool.add_tx(tx, tx_hash, blob_size, tvc, keeped_by_block);
 }
 
-bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& /*viewPub*/,
+bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& viewPub,
                                   const CryptoPQ::DsaPublicKey& spendPub,
                                   Difficulty& diffic, uint32_t& height,
                                   const BinaryArray& ex_nonce) {
+  return get_block_template_pq_ex(b, viewPub, spendPub, diffic, height, ex_nonce, false, 0);
+}
+
+bool Core::get_block_template_pq_ex(Block& b, const CryptoPQ::KemPublicKey& /*viewPub*/,
+                                     const CryptoPQ::DsaPublicKey& spendPub,
+                                     Difficulty& diffic, uint32_t& height,
+                                     const BinaryArray& ex_nonce,
+                                     bool fast_empty,
+                                     size_t max_free_reg) {
   size_t median_size;
   uint64_t already_generated_coins;
 
@@ -541,11 +550,15 @@ bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& /*viewP
   // the selector's budget by the exact overflow and rebuild. This avoids coupling
   // consensus safety to a hard-coded estimate of the PQ coinbase size.
   for (size_t selection_try = 0; selection_try != 10; ++selection_try) {
-    size_t txs_size;
-    uint64_t fee;
-    if (!m_mempool.fill_block_template(b, median_size, transaction_selection_limit,
-                                       already_generated_coins, txs_size, fee)) {
-      return false;
+    size_t txs_size = 0;
+    uint64_t fee = 0;
+    if (fast_empty) {
+      b.transactionHashes.clear();
+    } else {
+      if (!m_mempool.fill_block_template(b, median_size, transaction_selection_limit,
+                                         already_generated_coins, txs_size, fee, max_free_reg)) {
+        return false;
+      }
     }
 
     bool r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size,

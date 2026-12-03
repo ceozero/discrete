@@ -181,18 +181,20 @@
  * discrete_power_ctr is the global counter (never reset between phases); discrete_power_phase and
  * discrete_power_phase_i restart per phase. discrete_power_calls counts yespower-discrete executions and
  * backs the "zero yespower on early reject" test assertion. */
-static DISCRETE_POWER_THREAD_LOCAL const uint8_t *discrete_power_tape = NULL;
-static DISCRETE_POWER_THREAD_LOCAL uint64_t discrete_power_ctr = 0;
-static DISCRETE_POWER_THREAD_LOCAL uint32_t discrete_power_phase = 0;
-static DISCRETE_POWER_THREAD_LOCAL uint32_t discrete_power_phase_i = 0;
 static DISCRETE_POWER_THREAD_LOCAL uint64_t discrete_power_calls = 0;
 static DISCRETE_POWER_THREAD_LOCAL int discrete_power_tls_initialized = 0;
 static DISCRETE_POWER_THREAD_LOCAL yespower_local_t discrete_power_tls_local;
 
+typedef struct {
+    const uint8_t *tape;
+    uint32_t ctr;
+    uint32_t q;
+} discrete_tape_state_t;
+
 static void *alloc_region(yespower_region_t *region, size_t size)
 {
     size_t base_size = size;
-    uint8_t *base, *aligned;
+    uint8_t *base = NULL, *aligned = NULL;
 #ifdef MAP_ANON
     int flags =
 #ifdef MAP_NOCORE
@@ -200,31 +202,43 @@ static void *alloc_region(yespower_region_t *region, size_t size)
 #endif
         MAP_ANON | MAP_PRIVATE;
 #if defined(MAP_HUGETLB) && defined(HUGEPAGE_SIZE)
-    size_t new_size = size;
     const size_t hugepage_mask = (size_t)HUGEPAGE_SIZE - 1;
-    if (size >= HUGEPAGE_THRESHOLD && size + hugepage_mask >= size) {
-        flags |= MAP_HUGETLB;
-/*
- * Linux's munmap() fails on MAP_HUGETLB mappings if size is not a multiple of
- * huge page size, so let's round up to huge page size here.
- */
-        new_size = size + hugepage_mask;
-        new_size &= ~hugepage_mask;
-    }
-    base = mmap(NULL, new_size, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (base != MAP_FAILED) {
-        base_size = new_size;
-    } else if (flags & MAP_HUGETLB) {
-        flags &= ~MAP_HUGETLB;
-        base = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
-    }
-
-#else
-    base = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    size_t rounded_huge = (size + hugepage_mask) & ~hugepage_mask;
+    if (size >= HUGEPAGE_THRESHOLD && rounded_huge >= size) {
+        base = (uint8_t *)mmap(NULL, rounded_huge, PROT_READ | PROT_WRITE, flags | MAP_HUGETLB, -1, 0);
+        if (base != MAP_FAILED) {
+            base_size = rounded_huge;
+            aligned = base;
+        } else {
+            /* Over-allocate by 2 MiB and align virtual base to 2 MiB boundary for Linux THP */
+            size_t over_size = rounded_huge + (size_t)HUGEPAGE_SIZE;
+            base = (uint8_t *)mmap(NULL, over_size, PROT_READ | PROT_WRITE, flags, -1, 0);
+            if (base != MAP_FAILED) {
+                uintptr_t aligned_2m = ((uintptr_t)base + hugepage_mask) & ~hugepage_mask;
+#ifdef MADV_HUGEPAGE
+                (void)madvise((void *)aligned_2m, rounded_huge, MADV_HUGEPAGE);
 #endif
+                base_size = over_size;
+                aligned = (uint8_t *)aligned_2m;
+            } else {
+                base = NULL;
+            }
+        }
+    } else {
+        base = (uint8_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (base != MAP_FAILED) {
+            base_size = size;
+            aligned = base;
+        } else {
+            base = NULL;
+        }
+    }
+#else
+    base = (uint8_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (base == MAP_FAILED)
         base = NULL;
     aligned = base;
+#endif
 #elif defined(HAVE_POSIX_MEMALIGN)
     if ((errno = posix_memalign((void **)&base, 64, size)) != 0)
         base = NULL;
@@ -241,7 +255,7 @@ static void *alloc_region(yespower_region_t *region, size_t size)
     region->base = base;
     region->aligned = aligned;
     region->base_size = base ? base_size : 0;
-    region->aligned_size = base ? size : 0;
+    region->aligned_size = aligned ? size : 0;
     return aligned;
 }
 
@@ -1161,61 +1175,40 @@ static inline void discrete_power_xorw(salsa20_blk_t *blocks, uint32_t q, uint32
 }
 
 /*
- * Inject one tape word pair into the block-set X (s = 2r blocks, 32r logical
- * words) immediately before X is stored to V / used to index memory. r is the
- * yespower block parameter of the calling smix (1 for S-box generation, DISCRETE_POWER_R
- * otherwise). No-op when discrete_power_tape is NULL. Advances the global counter and the
- * phase-local iteration exactly once per call.
+ * Stack-local, TLS-free, branch-free DiscretePower tape injection.
  */
-static void discrete_power_inject(salsa20_blk_t *X, size_t r)
+static inline void discrete_power_inject_fast(salsa20_blk_t *X, size_t r,
+    discrete_tape_state_t *ts, uint32_t phase_i, uint32_t pc)
 {
-    uint64_t ctr;
-    uint32_t words, mask, i, q, lo, hi, pc, selector, lane0, delta, lane1;
+    const uint32_t words = (uint32_t)(32u * r);
+    const uint32_t mask = words - 1u;
+    const uint32_t q = ts->q;
+    const uint32_t lo = le32dec(ts->tape + 8u * q);
+    const uint32_t hi = le32dec(ts->tape + 8u * q + 4u);
+    const uint32_t ctr = ts->ctr;
 
-    if (!discrete_power_tape)
-        return;
+    const uint32_t selector = X[0].w[0]
+                            ^ discrete_power_rotl32(X[r].w[0], 7)
+                            ^ discrete_power_rotl32(X[2 * r - 1].w[3], 17)
+                            ^ (uint32_t)(0x9E3779B9u * (ctr + 1u))
+                            ^ (uint32_t)(0x7F4A7C15u * (phase_i + 1u))
+                            ^ pc;
 
-    ctr = discrete_power_ctr;
-    i = discrete_power_phase_i;
-    words = (uint32_t)(32u * r);
-    mask = words - 1u;
-    q = (uint32_t)(ctr % DISCRETE_POWER_TAPE_WORDS);
-    lo = le32dec(discrete_power_tape + 8u * q);
-    hi = le32dec(discrete_power_tape + 8u * q + 4u);
+    const uint32_t lane0 = selector & mask;
+    const uint32_t delta = ((selector >> 16) & mask) | 1u;
+    const uint32_t lane1 = (lane0 + delta) & mask;
 
-    switch (discrete_power_phase) {
-    case DISCRETE_POWER_PHASE_SBOX:  pc = 0x243F6A88u; break;
-    case DISCRETE_POWER_PHASE_FILL:  pc = 0x85A308D3u; break;
-    case DISCRETE_POWER_PHASE_RW:    pc = 0x13198A2Eu; break;
-    default:              pc = 0x03707344u; break;
-    }
+    X[lane0 >> 4].w[discrete_power_slot[lane0 & 15u]] ^= lo;
+    X[lane1 >> 4].w[discrete_power_slot[lane1 & 15u]] ^= hi;
 
-    selector = discrete_power_get(X, 0)
-             ^ discrete_power_rotl32(discrete_power_get(X, words >> 1), 7)
-             ^ discrete_power_rotl32(discrete_power_get(X, words - 1u), 17)
-             ^ (uint32_t)(0x9E3779B9u * (uint32_t)(ctr + 1u))
-             ^ (uint32_t)(0x7F4A7C15u * (uint32_t)(i + 1u))
-             ^ pc;
-
-    lane0 = selector & mask;
-    delta = ((selector >> 16) & mask) | 1u;   /* odd and non-zero => lane1 != lane0 */
-    lane1 = (lane0 + delta) & mask;
-
-    discrete_power_xorw(X, lane0, lo);
-    discrete_power_xorw(X, lane1, hi);
-
-    discrete_power_ctr = ctr + 1u;
-    discrete_power_phase_i = i + 1u;
+    ts->ctr = ctr + 1u;
+    ts->q = (q + 1u == DISCRETE_POWER_TAPE_WORDS) ? 0u : (q + 1u);
 }
 #endif
 
 /**
  * smix1(B, r, N, V, XY, S):
- * Compute first loop of B = SMix_r(B, N).  The input B must be 128r bytes in
- * length; the temporary storage V must be 128rN bytes in length; the temporary
- * storage XY must be 128r+64 bytes in length.  N must be even and at least 4.
- * The array V must be aligned to a multiple of 64 bytes, and arrays B and XY
- * to a multiple of at least 16 bytes.
+ * Compute first loop of B = SMix_r(B, N).
  */
 static void smix1(uint8_t *B, size_t r, uint32_t N,
     salsa20_blk_t *V, salsa20_blk_t *XY, pwxform_ctx_t *ctx)
@@ -1243,14 +1236,8 @@ static void smix1(uint8_t *B, size_t r, uint32_t N,
         blockmix(&X[(i - 1) * 2], &X[i * 2], 1, ctx);
 #endif
 
-#if _YESPOWER_OPT_C_PASS_ > 1
-    discrete_power_inject(X, r);
-#endif
     blockmix(X, Y, r, ctx);
     X = Y + s;
-#if _YESPOWER_OPT_C_PASS_ > 1
-    discrete_power_inject(Y, r);
-#endif
     blockmix(Y, X, r, ctx);
     j = integerify(X, r);
 
@@ -1261,17 +1248,11 @@ static void smix1(uint8_t *B, size_t r, uint32_t N,
             j &= n - 1;
             j += i - 1;
             V_j = &V[j * s];
-#if _YESPOWER_OPT_C_PASS_ > 1
-            discrete_power_inject(X, r);
-#endif
             j = blockmix_xor(X, V_j, Y, r, ctx);
             j &= n - 1;
             j += i;
             V_j = &V[j * s];
             X = Y + s;
-#if _YESPOWER_OPT_C_PASS_ > 1
-            discrete_power_inject(Y, r);
-#endif
             j = blockmix_xor(Y, V_j, X, r, ctx);
         }
     }
@@ -1281,16 +1262,10 @@ static void smix1(uint8_t *B, size_t r, uint32_t N,
     j += N - 2 - n;
     V_j = &V[j * s];
     Y = X + s;
-#if _YESPOWER_OPT_C_PASS_ > 1
-    discrete_power_inject(X, r);
-#endif
     j = blockmix_xor(X, V_j, Y, r, ctx);
     j &= n - 1;
     j += N - 1 - n;
     V_j = &V[j * s];
-#if _YESPOWER_OPT_C_PASS_ > 1
-    discrete_power_inject(Y, r);
-#endif
     blockmix_xor(Y, V_j, XY, r, ctx);
 
     for (i = 0; i < 2 * r; i++) {
@@ -1306,11 +1281,6 @@ static void smix1(uint8_t *B, size_t r, uint32_t N,
 
 /**
  * smix2(B, r, N, Nloop, V, XY, S):
- * Compute second loop of B = SMix_r(B, N).  The input B must be 128r bytes in
- * length; the temporary storage V must be 128rN bytes in length; the temporary
- * storage XY must be 256r bytes in length.  N must be a power of 2 and at
- * least 2.  Nloop must be even.  The array V must be aligned to a multiple of
- * 64 bytes, and arrays B and XY to a multiple of at least 16 bytes.
  */
 static void smix2(uint8_t *B, size_t r, uint32_t N, uint32_t Nloop,
     salsa20_blk_t *V, salsa20_blk_t *XY, pwxform_ctx_t *ctx)
@@ -1336,14 +1306,8 @@ static void smix2(uint8_t *B, size_t r, uint32_t N, uint32_t Nloop,
 #endif
         do {
             salsa20_blk_t *V_j = &V[j * s];
-#if _YESPOWER_OPT_C_PASS_ > 1
-            discrete_power_inject(X, r);
-#endif
             j = blockmix_xor_save(X, V_j, r, ctx) & (N - 1);
             V_j = &V[j * s];
-#if _YESPOWER_OPT_C_PASS_ > 1
-            discrete_power_inject(X, r);
-#endif
             j = blockmix_xor_save(X, V_j, r, ctx) & (N - 1);
         } while (Nloop -= 2);
 #if _YESPOWER_OPT_C_PASS_ == 1
@@ -1366,15 +1330,6 @@ static void smix2(uint8_t *B, size_t r, uint32_t N, uint32_t Nloop,
     }
 }
 
-/**
- * smix(B, r, N, V, XY, S):
- * Compute B = SMix_r(B, N).  The input B must be 128rp bytes in length; the
- * temporary storage V must be 128rN bytes in length; the temporary storage
- * XY must be 256r bytes in length.  N must be a power of 2 and at least 16.
- * The array V must be aligned to a multiple of 64 bytes, and arrays B and XY
- * to a multiple of at least 16 bytes (aligning them to 64 bytes as well saves
- * cache lines, but it might also result in cache bank conflicts).
- */
 static void smix(uint8_t *B, size_t r, uint32_t N,
     salsa20_blk_t *V, salsa20_blk_t *XY, pwxform_ctx_t *ctx)
 {
@@ -1389,26 +1344,154 @@ static void smix(uint8_t *B, size_t r, uint32_t N,
     Nloop_rw++; Nloop_rw &= ~(uint32_t)1; /* round up to even */
 #endif
 
-#if _YESPOWER_OPT_C_PASS_ > 1
-    /* DiscretePower: the global counter is never reset here (only in
-     * yespower_discrete before smix); the phase id and phase-local iteration restart
-     * per phase. No-op unless a tape is active. */
-    if (discrete_power_tape) { discrete_power_phase = DISCRETE_POWER_PHASE_SBOX; discrete_power_phase_i = 0; }
-#endif
     smix1(B, 1, ctx->Sbytes / 128, (salsa20_blk_t *)ctx->S0, XY, NULL);
-#if _YESPOWER_OPT_C_PASS_ > 1
-    if (discrete_power_tape) { discrete_power_phase = DISCRETE_POWER_PHASE_FILL; discrete_power_phase_i = 0; }
-#endif
     smix1(B, r, N, V, XY, ctx);
-#if _YESPOWER_OPT_C_PASS_ > 1
-    if (discrete_power_tape) { discrete_power_phase = DISCRETE_POWER_PHASE_RW; discrete_power_phase_i = 0; }
-#endif
     smix2(B, r, N, Nloop_rw /* must be > 2 */, V, XY, ctx);
 #if _YESPOWER_OPT_C_PASS_ == 1
     if (Nloop_all > Nloop_rw)
         smix2(B, r, N, 2, V, XY, ctx);
 #endif
 }
+
+#if _YESPOWER_OPT_C_PASS_ > 1
+/* Dedicated TLS-free, branch-free DiscretePower SMix 1.0 kernel */
+static void smix_discrete_1_0(uint8_t *B, size_t r, uint32_t N,
+    salsa20_blk_t *V, salsa20_blk_t *XY, pwxform_ctx_t *ctx,
+    const uint8_t *tape, uint8_t last_block_out[64])
+{
+    discrete_tape_state_t ts = { tape, 0u, 0u };
+    uint32_t i, j, n;
+
+    /* 1. Phase SBOX (pc = 0x243F6A88u, r = 1) */
+    {
+        salsa20_blk_t *Vs = (salsa20_blk_t *)ctx->S0;
+        uint32_t Ns = ctx->Sbytes / 128;
+        salsa20_blk_t *X = Vs, *Y = &Vs[2], *V_j;
+        uint32_t phase_i = 0;
+
+        for (i = 0; i < 2; i++) {
+            const salsa20_blk_t *src = (const salsa20_blk_t *)&B[i * 64];
+            salsa20_blk_t tmp;
+            for (size_t k = 0; k < 16; k++)
+                tmp.w[k] = le32dec(&src->w[k]);
+            salsa20_simd_shuffle(&tmp, &X[i]);
+        }
+
+        discrete_power_inject_fast(X, 1, &ts, phase_i++, 0x243F6A88u);
+        blockmix(X, Y, 1, NULL);
+        X = Y + 2;
+        discrete_power_inject_fast(Y, 1, &ts, phase_i++, 0x243F6A88u);
+        blockmix(Y, X, 1, NULL);
+        j = integerify(X, 1);
+
+        for (n = 2; n < Ns; n <<= 1) {
+            uint32_t m = (n < Ns / 2) ? n : (Ns - 1 - n);
+            for (i = 1; i < m; i += 2) {
+                Y = X + 2;
+                j = (j & (n - 1)) + (i - 1);
+                V_j = &Vs[(size_t)j * 2];
+                discrete_power_inject_fast(X, 1, &ts, phase_i++, 0x243F6A88u);
+                j = blockmix_xor(X, V_j, Y, 1, NULL);
+                j = (j & (n - 1)) + i;
+                V_j = &Vs[(size_t)j * 2];
+                X = Y + 2;
+                discrete_power_inject_fast(Y, 1, &ts, phase_i++, 0x243F6A88u);
+                j = blockmix_xor(Y, V_j, X, 1, NULL);
+            }
+        }
+        n >>= 1;
+        j = (j & (n - 1)) + (Ns - 2 - n);
+        V_j = &Vs[(size_t)j * 2];
+        Y = X + 2;
+        discrete_power_inject_fast(X, 1, &ts, phase_i++, 0x243F6A88u);
+        j = blockmix_xor(X, V_j, Y, 1, NULL);
+        j = (j & (n - 1)) + (Ns - 1 - n);
+        V_j = &Vs[(size_t)j * 2];
+        discrete_power_inject_fast(Y, 1, &ts, phase_i++, 0x243F6A88u);
+        blockmix_xor(Y, V_j, XY, 1, NULL);
+    }
+
+    /* 2. Phase FILL (pc = 0x85A308D3u): XY[0..1] already holds shuffled B[0..127] */
+    {
+        size_t s = 2 * r;
+        salsa20_blk_t *X = V, *Y = &V[s], *V_j;
+        uint32_t phase_i = 0;
+
+        X[0] = XY[0];
+        X[1] = XY[1];
+        for (i = 1; i < r; i++)
+            blockmix(&X[(i - 1) * 2], &X[i * 2], 1, ctx);
+
+        discrete_power_inject_fast(X, r, &ts, phase_i++, 0x85A308D3u);
+        blockmix(X, Y, r, ctx);
+        X = Y + s;
+        discrete_power_inject_fast(Y, r, &ts, phase_i++, 0x85A308D3u);
+        blockmix(Y, X, r, ctx);
+        j = integerify(X, r);
+
+        for (n = 2; n < N; n <<= 1) {
+            uint32_t m = (n < N / 2) ? n : (N - 1 - n);
+            for (i = 1; i < m; i += 2) {
+                Y = X + s;
+                j = (j & (n - 1)) + (i - 1);
+                V_j = &V[(size_t)j * s];
+                discrete_power_inject_fast(X, r, &ts, phase_i++, 0x85A308D3u);
+                j = blockmix_xor(X, V_j, Y, r, ctx);
+                j = (j & (n - 1)) + i;
+                V_j = &V[(size_t)j * s];
+                X = Y + s;
+                discrete_power_inject_fast(Y, r, &ts, phase_i++, 0x85A308D3u);
+                j = blockmix_xor(Y, V_j, X, r, ctx);
+            }
+        }
+        n >>= 1;
+        j = (j & (n - 1)) + (N - 2 - n);
+        V_j = &V[(size_t)j * s];
+        Y = X + s;
+        discrete_power_inject_fast(X, r, &ts, phase_i++, 0x85A308D3u);
+        j = blockmix_xor(X, V_j, Y, r, ctx);
+        j = (j & (n - 1)) + (N - 1 - n);
+        V_j = &V[(size_t)j * s];
+        discrete_power_inject_fast(Y, r, &ts, phase_i++, 0x85A308D3u);
+        blockmix_xor(Y, V_j, XY, r, ctx);
+    }
+
+    /* 3. Phase RW (pc = 0x13198A2Eu): XY[0..2r-1] already holds shuffled X */
+    {
+        size_t s = 2 * r;
+        salsa20_blk_t *X = XY;
+        uint32_t Nloop = ((N + 2) / 3 + 1) & ~(uint32_t)1;
+        uint32_t phase_i = 0;
+        j = integerify(X, r) & (N - 1);
+
+        do {
+            salsa20_blk_t *V_j = &V[(size_t)j * s];
+#ifdef PREFETCH
+            PREFETCH(&V_j[s - 1], _MM_HINT_T0)
+            PREFETCH(&V_j[0], _MM_HINT_T0)
+#endif
+            discrete_power_inject_fast(X, r, &ts, phase_i++, 0x13198A2Eu);
+            j = blockmix_xor_save(X, V_j, r, ctx) & (N - 1);
+
+            V_j = &V[(size_t)j * s];
+#ifdef PREFETCH
+            PREFETCH(&V_j[s - 1], _MM_HINT_T0)
+            PREFETCH(&V_j[0], _MM_HINT_T0)
+#endif
+            discrete_power_inject_fast(X, r, &ts, phase_i++, 0x13198A2Eu);
+            j = blockmix_xor_save(X, V_j, r, ctx) & (N - 1);
+        } while (Nloop -= 2);
+
+        {
+            salsa20_blk_t tmp, dst_blk;
+            for (size_t k = 0; k < 16; k++)
+                le32enc(&tmp.w[k], X[s - 1].w[k]);
+            salsa20_simd_unshuffle(&tmp, &dst_blk);
+            memcpy(last_block_out, &dst_blk, 64);
+        }
+    }
+}
+#endif
 
 #if _YESPOWER_OPT_C_PASS_ == 1
 #undef _YESPOWER_OPT_C_PASS_
@@ -1575,22 +1658,18 @@ int yespower_discrete(yespower_local_t *local,
     pbkdf2_blake256(init_hash, sizeof(init_hash), src, srclen, 1, B, 128);
     memcpy(init_hash, B, sizeof(init_hash));
 
-    /* Arm signature-tape injection for exactly this smix, then disarm so plain
-     * yespower on this thread is never affected. discrete_power_ctr starts at zero here and
-     * is not reset again until the next execution. */
+    /* TLS-free, branch-free DiscretePower execution */
     discrete_power_calls++;
-    discrete_power_tape = tape;
-    discrete_power_ctr = 0;
-    smix_1_0(B, r, N, V, XY, &ctx);
-    discrete_power_tape = NULL;
-
-    hmac_blake256_hash((uint8_t *)dst, B + B_size - 64, 64, init_hash, sizeof(init_hash));
+    {
+        uint8_t last_blk[64];
+        smix_discrete_1_0(B, r, N, V, XY, &ctx, tape, last_blk);
+        hmac_blake256_hash((uint8_t *)dst, last_blk, 64, init_hash, sizeof(init_hash));
+    }
 
     /* Success! */
     return 0;
 
 fail:
-    discrete_power_tape = NULL;
     memset(dst, 0xff, sizeof(*dst));
     return -1;
 }

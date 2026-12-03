@@ -67,6 +67,7 @@ namespace CryptoNote {
      virtual bool handle_block_found(Block& b) override;
      // PQ native block template using ML-KEM view + ML-DSA spend public keys.
      virtual bool get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& viewPub, const CryptoPQ::DsaPublicKey& spendPub, Difficulty& diffic, uint32_t& height, const BinaryArray& ex_nonce) override;
+     bool get_block_template_pq_ex(Block& b, const CryptoPQ::KemPublicKey& viewPub, const CryptoPQ::DsaPublicKey& spendPub, Difficulty& diffic, uint32_t& height, const BinaryArray& ex_nonce, bool fast_empty, size_t max_free_reg = 0);
      virtual bool getBlockLongHash(Crypto::cn_context &context, const Block& b, Crypto::Hash& res) override;
 
      bool addObserver(ICoreObserver* observer) override;

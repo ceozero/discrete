@@ -85,6 +85,56 @@ TEST_F(PqDeliveryPool, CachedReadinessStillObeysEachEraAndRollback) {
   EXPECT_EQ(pool.get_transactions_count(), 2u);
 }
 
+TEST_F(PqDeliveryPool, SkipsLossMakingTxWhenQuadraticPenaltyExceedsFee) {
+  core.height = 100;
+  // Add a huge transaction whose blobSize pushes block size past median_size (blockGrantedFullRewardZone),
+  // incurring quadratic base-reward penalty much larger than its 1 atomic unit fee.
+  Transaction tx{};
+  tx.version = TRANSACTION_VERSION_1;
+  tx.txType = TX_PQ_V2;
+  Crypto::Hash id{};
+  id.data[0] = 0x99;
+  tx_verification_context tvc{};
+  const size_t fullZone = currency.blockGrantedFullRewardZoneByBlockVersion(BLOCK_MAJOR_VERSION_1);
+  ASSERT_TRUE(pool.add_tx(tx, id, fullZone + 40000, tvc, false));
+  ids.push_back(id);
+
+  Block block{};
+  size_t size = 0;
+  uint64_t fee = 0;
+  ASSERT_TRUE(pool.fill_block_template(block, fullZone, fullZone * 2, 0, size, fee));
+  EXPECT_TRUE(block.transactionHashes.empty())
+      << "fill_block_template must skip a low-fee oversized tx that reduces net block reward";
+  EXPECT_EQ(size, 0u);
+  EXPECT_EQ(fee, 0u);
+}
+
+TEST_F(PqDeliveryPool, RespectsMaxFreeRegSoftCap) {
+  core.height = 100;
+  for (size_t k = 0; k < 15; ++k) {
+    Transaction tx{};
+    tx.version = TRANSACTION_VERSION_1;
+    tx.txType = TX_FREE_REG;
+    Crypto::Hash id{};
+    id.data[0] = static_cast<uint8_t>(0x30 + k);
+    tx_verification_context tvc{};
+    ASSERT_TRUE(pool.add_tx(tx, id, 100, tvc, false));
+    ids.push_back(id);
+  }
+
+  Block capped{};
+  size_t size = 0;
+  uint64_t fee = 0;
+  ASSERT_TRUE(pool.fill_block_template(capped, 1000000, 2000000, 0, size, fee, 10));
+  EXPECT_EQ(capped.transactionHashes.size(), 10u);
+
+  Block uncapped{};
+  size = 0;
+  fee = 0;
+  ASSERT_TRUE(pool.fill_block_template(uncapped, 1000000, 2000000, 0, size, fee, 0));
+  EXPECT_EQ(uncapped.transactionHashes.size(), 15u);
+}
+
 TEST_F(PqDeliveryPool, TemplateFirstKeepsPolicyAndRetryChecks) {
   core.height=100;
   add(TX_PQ_V2);

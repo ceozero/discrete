@@ -67,6 +67,8 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
   //---------------------------------------------------------------------------------
   class BlockTemplate {
   public:
+    explicit BlockTemplate(size_t maxFreeReg = parameters::FREE_REG_PER_BLOCK)
+      : m_maxFreeReg(std::min<size_t>(maxFreeReg, parameters::FREE_REG_PER_BLOCK)) {}
 
     bool addTransaction(const Crypto::Hash& txid, const Transaction& tx) {
       if (!canAdd(tx))
@@ -114,7 +116,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
         return false;
       }
       if (tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_FREE_REG &&
-          m_freeRegCount >= parameters::FREE_REG_PER_BLOCK) {
+          m_freeRegCount >= m_maxFreeReg) {
         return false;
       }
       return true;
@@ -123,6 +125,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
     std::unordered_set<Crypto::KeyImage> m_keyImages;
     std::unordered_set<Crypto::Hash> m_pqAccountRegistrations;
     size_t m_freeRegCount = 0;
+    size_t m_maxFreeReg = parameters::FREE_REG_PER_BLOCK;
     std::set<std::pair<uint64_t, uint64_t>> m_usedOutputs;
     std::vector<Crypto::Hash> m_txHashes;
   };
@@ -469,7 +472,8 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
   }
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::fill_block_template(Block& bl, size_t median_size, size_t maxCumulativeSize,
-                                           uint64_t already_generated_coins, size_t& total_size, uint64_t& fee) {
+                                           uint64_t already_generated_coins, size_t& total_size, uint64_t& fee,
+                                           size_t max_free_reg) {
     std::lock_guard<std::recursive_mutex> lock(m_transactions_lock);
 
     total_size = 0;
@@ -478,14 +482,27 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
     size_t max_total_size = (125 * median_size) / 100;
     max_total_size = std::min(max_total_size, maxCumulativeSize) - m_currency.minerTxBlobReservedSize();
 
-    BlockTemplate blockTemplate;
+    const size_t effectiveMaxFreeReg = (max_free_reg > 0)
+      ? std::min<size_t>(max_free_reg, parameters::FREE_REG_PER_BLOCK)
+      : parameters::FREE_REG_PER_BLOCK;
+    BlockTemplate blockTemplate(effectiveMaxFreeReg);
+
+    const uint32_t currentHeight = m_core.getCurrentBlockchainHeight();
+    const uint8_t majorVersion = BLOCK_MAJOR_VERSION_1;
+    // PQ coinbase carries a 1952B ML-DSA-65 pubkey + header (~2.2 KB). Account for it when checking
+    // quadratic block size penalty so adding low-fee or zero-fee txs never burns base block reward.
+    const size_t coinbaseEstimate = std::max<size_t>(m_currency.minerTxBlobReservedSize(), 2300);
+    uint64_t bestReward = 0;
+    int64_t initialEmission = 0;
+    const bool trackMarginalReward = m_currency.getBlockReward(
+      majorVersion, median_size, coinbaseEstimate, already_generated_coins, 0, bestReward, initialEmission);
 
     for (auto i = m_fee_index.begin(); i != m_fee_index.end(); ++i) {
       const auto& txd = *i;
 
       // Re-evaluate the delivery era before either cached or uncached readiness.
       if (txd.tx.version == TRANSACTION_VERSION_1 && isPqTransfer(txd.tx.txType) &&
-          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, m_core.getCurrentBlockchainHeight())) {
+          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, currentHeight)) {
         continue;
       }
 
@@ -494,8 +511,23 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
         continue;
       }
 
+      if (trackMarginalReward) {
+        uint64_t candidateReward = 0;
+        int64_t candidateEmission = 0;
+        const size_t candidateSize = coinbaseEstimate + total_size + txd.blobSize;
+        if (!m_currency.getBlockReward(majorVersion, median_size, candidateSize,
+                                       already_generated_coins, fee + txd.fee,
+                                       candidateReward, candidateEmission) ||
+            candidateReward < bestReward) {
+          logger(DEBUGGING) << "Transaction " << txd.id
+                            << " skipped in block template: quadratic size penalty reduces net reward ("
+                            << candidateReward << " < " << bestReward << ")";
+          continue;
+        }
+      }
+
       tx_verification_context tvc = boost::value_initialized<tx_verification_context>();
-      if (!m_core.check_tx_fee(txd.tx, getObjectHash(txd.tx), txd.blobSize, tvc, m_core.getCurrentBlockchainHeight())) {
+      if (!m_core.check_tx_fee(txd.tx, txd.id, txd.blobSize, tvc, currentHeight)) {
         logger(DEBUGGING) << "Transaction " << txd.id << " not included to block template because fee is insufficient";
         continue;
       }
@@ -531,6 +563,11 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
       if (ready && blockTemplate.addTransaction(txd.id, txd.tx)) {
         total_size += txd.blobSize;
         fee += txd.fee;
+        if (trackMarginalReward) {
+          int64_t unusedEmission = 0;
+          m_currency.getBlockReward(majorVersion, median_size, coinbaseEstimate + total_size,
+                                    already_generated_coins, fee, bestReward, unusedEmission);
+        }
         logger(DEBUGGING) << "Transaction " << txd.id << " included to block template";
       } else {
         logger(DEBUGGING) << "Transaction " << txd.id << " is failed to include to block template";

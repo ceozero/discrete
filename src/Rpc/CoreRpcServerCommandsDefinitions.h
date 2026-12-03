@@ -1424,10 +1424,18 @@ struct COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER {
   struct request {
     std::string miner_spend_pub; // Hex encoded 1952-byte ML-DSA-65 public key
     uint32_t reserve_size = 8;   // ExtraNonce bytes reserved in coinbase extra
+    std::string known_top_hash;  // Optional: 32-byte hex of controller's known chain tip for long-poll
+    uint64_t long_poll_timeout_ms = 0; // Optional: max wait ms when tip matches known_top_hash
+    bool fast_empty = false;     // Optional: skip mempool fill for <0.2ms empty-block tip-switch sprint
+    uint32_t max_free_reg = 0;   // Optional: soft cap on zero-fee TX_FREE_REG per block (0 = default 10)
 
     void serialize(ISerializer& s) {
       KV_MEMBER(miner_spend_pub)
       KV_MEMBER(reserve_size)
+      KV_MEMBER(known_top_hash)
+      KV_MEMBER(long_poll_timeout_ms)
+      KV_MEMBER(fast_empty)
+      KV_MEMBER(max_free_reg)
     }
   };
 
@@ -1479,6 +1487,8 @@ struct COMMAND_RPC_SUBMITBLOCK_CLUSTER {
     uint64_t reward = 0;
     uint32_t unlock_height = 0;
     std::string status;
+    bool has_next_template = false;
+    COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response next_template;
 
     void serialize(ISerializer& s) {
       KV_MEMBER(block_hash)
@@ -1486,6 +1496,11 @@ struct COMMAND_RPC_SUBMITBLOCK_CLUSTER {
       KV_MEMBER(reward)
       KV_MEMBER(unlock_height)
       KV_MEMBER(status)
+      if (has_next_template || s.type() == ISerializer::INPUT) {
+        if (s(next_template, "next_template") && s.type() == ISerializer::INPUT) {
+          has_next_template = true;
+        }
+      }
     }
   };
 };

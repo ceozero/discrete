@@ -59,6 +59,8 @@
 #include "Common/SecureMemory.h"
 #include "CoreRpcServerErrorCodes.h"
 #include "JsonRpc.h"
+#include "System/Timer.h"
+#include "System/InterruptedException.h"
 
 #undef ERROR
 
@@ -264,6 +266,10 @@ RpcServer::RpcServer(
     m_httpsServer->setRequestHandler(
       std::bind(&RpcServer::processRequest, this, std::placeholders::_1, std::placeholders::_2));
   }
+
+  m_longPollHub = std::make_shared<LongPollHub>();
+  m_clusterCoreObserver = std::make_unique<ClusterCoreObserver>(m_dispatcher, m_longPollHub);
+  m_core.addObserver(m_clusterCoreObserver.get());
 }
 
 RpcServer::~RpcServer() {
@@ -305,6 +311,15 @@ void RpcServer::start() {
 
 void RpcServer::stop() {
   logger(Logging::INFO) << "Stopping RPC server...";
+
+  if (m_clusterCoreObserver) {
+    m_core.removeObserver(m_clusterCoreObserver.get());
+    m_clusterCoreObserver.reset();
+  }
+  if (m_longPollHub) {
+    m_longPollHub->active.store(false, std::memory_order_release);
+    m_longPollHub->wakeAll();
+  }
 
   if (m_httpServer) {
     m_httpServer->stop();
@@ -2237,29 +2252,43 @@ bool RpcServer::on_resolve_pq_account(const COMMAND_RPC_RESOLVE_PQ_ACCOUNT::requ
   return true;
 }
 
-bool RpcServer::on_getblocktemplate_cluster(
-    const COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::request& req,
+bool RpcServer::buildClusterTemplate(
+    const CryptoPQ::DsaPublicKey& spendPub,
+    const std::string& spendPubHex,
+    uint32_t reserveSize,
+    bool fastEmpty,
+    uint32_t maxFreeReg,
     COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response& res) {
-  if (m_restricted_rpc) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Method disabled in restricted RPC mode" };
+  const uint32_t effectiveMaxFreeReg = (maxFreeReg > 0) ? maxFreeReg : 10u;
+  const Crypto::Hash tailHash = m_core.get_tail_id();
+  const size_t poolCount = fastEmpty ? 0u : m_core.getPoolTransactionsCount();
+  const uint64_t timeBucket = static_cast<uint64_t>(time(nullptr)) / 2u;
+
+  ClusterTemplateCacheKey cacheKey{
+    tailHash,
+    poolCount,
+    spendPubHex,
+    reserveSize,
+    fastEmpty,
+    effectiveMaxFreeReg,
+    timeBucket
+  };
+
+  {
+    std::lock_guard<std::mutex> lock(m_clusterTemplatesMutex);
+    if (m_hasCachedClusterResponse && m_cachedClusterKey == cacheKey) {
+      res = m_cachedClusterResponse;
+      return true;
+    }
   }
 
-  if (req.reserve_size > TX_EXTRA_NONCE_MAX_COUNT) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Too big reserve_size, maximum 255" };
-  }
-
-  CryptoPQ::DsaPublicKey spendPub{};
-  size_t sz = 0;
-  if (!Common::fromHex(req.miner_spend_pub, spendPub.data(), spendPub.size(), sz) || sz != spendPub.size()) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid miner_spend_pub hex (expected 1952 bytes)" };
-  }
-
-  BinaryArray extraNonce(req.reserve_size, 0x5A);
+  BinaryArray extraNonce(reserveSize, 0x5A);
   CryptoPQ::KemPublicKey dummyViewPub{};
   Block b;
   Difficulty diffic = 0;
   uint32_t height = 0;
-  if (!m_core.get_block_template_pq(b, dummyViewPub, spendPub, diffic, height, extraNonce)) {
+  if (!m_core.get_block_template_pq_ex(b, dummyViewPub, spendPub, diffic, height, extraNonce,
+                                       fastEmpty, effectiveMaxFreeReg)) {
     throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Failed to create PQ block template" };
   }
 
@@ -2315,21 +2344,6 @@ bool RpcServer::on_getblocktemplate_cluster(
   CryptoPQ::Hash256 tplDigest = CryptoPQ::sha3_256(blockBlob.data(), blockBlob.size());
   std::string templateId = Common::toHex(tplDigest.data(), 16);
 
-  {
-    std::lock_guard<std::mutex> lock(m_clusterTemplatesMutex);
-    // Keep up to 64 recent templates in ring buffer.
-    for (auto it = m_clusterTemplates.begin(); it != m_clusterTemplates.end(); ++it) {
-      if (it->first == templateId) {
-        m_clusterTemplates.erase(it);
-        break;
-      }
-    }
-    m_clusterTemplates.emplace_back(templateId, b);
-    while (m_clusterTemplates.size() > 64) {
-      m_clusterTemplates.pop_front();
-    }
-  }
-
   res.height = height;
   res.difficulty = diffic;
   res.expected_reward = reward;
@@ -2338,7 +2352,95 @@ bool RpcServer::on_getblocktemplate_cluster(
   res.blockhashing_blob = Common::toHex(hashingBlob.data(), hashingBlob.size());
   res.template_id = templateId;
   res.status = CORE_RPC_STATUS_OK;
+
+  {
+    std::lock_guard<std::mutex> lock(m_clusterTemplatesMutex);
+    // Keep up to 256 recent templates in ring buffer so fast template_id-only submits rarely miss.
+    for (auto it = m_clusterTemplates.begin(); it != m_clusterTemplates.end(); ++it) {
+      if (it->templateId == templateId) {
+        m_clusterTemplates.erase(it);
+        break;
+      }
+    }
+    ClusterTemplateEntry entry;
+    entry.templateId = templateId;
+    entry.block = std::move(b);
+    entry.spendPub = spendPub;
+    entry.spendPubHex = spendPubHex;
+    entry.reserveSize = reserveSize;
+    m_clusterTemplates.emplace_back(std::move(entry));
+    while (m_clusterTemplates.size() > 256) {
+      m_clusterTemplates.pop_front();
+    }
+
+    cacheKey.tailHash = m_clusterTemplates.back().block.previousBlockHash;
+    m_cachedClusterKey = std::move(cacheKey);
+    m_cachedClusterResponse = res;
+    m_hasCachedClusterResponse = true;
+  }
+
   return true;
+}
+
+bool RpcServer::on_getblocktemplate_cluster(
+    const COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::request& req,
+    COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response& res) {
+  if (m_restricted_rpc) {
+    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Method disabled in restricted RPC mode" };
+  }
+
+  if (req.reserve_size > TX_EXTRA_NONCE_MAX_COUNT) {
+    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Too big reserve_size, maximum 255" };
+  }
+
+  CryptoPQ::DsaPublicKey spendPub{};
+  size_t sz = 0;
+  if (!Common::fromHex(req.miner_spend_pub, spendPub.data(), spendPub.size(), sz) || sz != spendPub.size()) {
+    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid miner_spend_pub hex (expected 1952 bytes)" };
+  }
+
+  // Cooperative coroutine long-poll: suspend this HTTP fiber until either the blockchain tip
+  // changes (woken in microseconds by ClusterCoreObserver) or long_poll_timeout_ms expires.
+  if (req.long_poll_timeout_ms > 0 && !req.known_top_hash.empty() && m_longPollHub &&
+      m_longPollHub->active.load(std::memory_order_acquire)) {
+    const uint64_t timeoutMs = std::min<uint64_t>(req.long_poll_timeout_ms, 15000u);
+    if (Common::podToHex(m_core.get_tail_id()) == req.known_top_hash) {
+      System::Event wakeEvent(m_dispatcher);
+      System::ContextGroup timeoutGroup(m_dispatcher);
+      auto hub = m_longPollHub;
+      hub->waiters.push_back(&wakeEvent);
+
+      struct WaiterCleanup {
+        std::shared_ptr<LongPollHub> hub;
+        System::Event* ev;
+        System::ContextGroup& cg;
+        ~WaiterCleanup() {
+          auto& w = hub->waiters;
+          w.erase(std::remove(w.begin(), w.end(), ev), w.end());
+          cg.interrupt();
+          cg.wait();
+        }
+      } cleanup{ hub, &wakeEvent, timeoutGroup };
+
+      if (Common::podToHex(m_core.get_tail_id()) == req.known_top_hash &&
+          hub->active.load(std::memory_order_acquire)) {
+        timeoutGroup.spawn([this, timeoutMs, &wakeEvent]() {
+          try {
+            System::Timer(m_dispatcher).sleep(std::chrono::milliseconds(timeoutMs));
+            wakeEvent.set();
+          } catch (const System::InterruptedException&) {
+          }
+        });
+        try {
+          wakeEvent.wait();
+        } catch (const System::InterruptedException&) {
+        }
+      }
+    }
+  }
+
+  return buildClusterTemplate(spendPub, req.miner_spend_pub, req.reserve_size,
+                              req.fast_empty, req.max_free_reg, res);
 }
 
 bool RpcServer::on_submitblock_cluster(
@@ -2350,6 +2452,10 @@ bool RpcServer::on_submitblock_cluster(
 
   Block b;
   bool foundTemplate = false;
+  bool hasMinerIdentity = false;
+  CryptoPQ::DsaPublicKey cachedSpendPub{};
+  std::string cachedSpendPubHex;
+  uint32_t cachedReserveSize = 8;
 
   if (!req.blocktemplate_blob.empty()) {
     BinaryArray blockBlob;
@@ -2357,11 +2463,21 @@ bool RpcServer::on_submitblock_cluster(
       throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid blocktemplate_blob" };
     }
     foundTemplate = true;
+    std::array<uint8_t, PQ_AUTH_PUB_SIZE> rawPub{};
+    if (getPqMinerSpendPubFromExtra(b.baseTransaction.extra, rawPub)) {
+      std::copy(rawPub.begin(), rawPub.end(), cachedSpendPub.begin());
+      cachedSpendPubHex = Common::toHex(cachedSpendPub.data(), cachedSpendPub.size());
+      hasMinerIdentity = true;
+    }
   } else if (!req.template_id.empty()) {
     std::lock_guard<std::mutex> lock(m_clusterTemplatesMutex);
     for (const auto& entry : m_clusterTemplates) {
-      if (entry.first == req.template_id) {
-        b = entry.second;
+      if (entry.templateId == req.template_id) {
+        b = entry.block;
+        cachedSpendPub = entry.spendPub;
+        cachedSpendPubHex = entry.spendPubHex;
+        cachedReserveSize = entry.reserveSize;
+        hasMinerIdentity = !cachedSpendPubHex.empty();
         foundTemplate = true;
         break;
       }
@@ -2407,6 +2523,19 @@ bool RpcServer::on_submitblock_cluster(
   res.reward = reward;
   res.unlock_height = static_cast<uint32_t>(b.baseTransaction.unlockHeight);
   res.status = CORE_RPC_STATUS_OK;
+
+  // 0-RTT fast-empty next-height template: inline H+1 template directly in the submit response
+  // so cluster-controller can switch all miners to H+1 immediately without a second RPC round-trip.
+  if (hasMinerIdentity) {
+    try {
+      if (buildClusterTemplate(cachedSpendPub, cachedSpendPubHex, cachedReserveSize,
+                               /*fastEmpty=*/true, 10u, res.next_template)) {
+        res.has_next_template = true;
+      }
+    } catch (...) {
+      res.has_next_template = false;
+    }
+  }
   return true;
 }
 

@@ -20,11 +20,13 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include "HTTP/HttpServer.h"
 #include "HTTP/HttpRequest.h"
 #include "HTTP/HttpResponse.h"
@@ -33,11 +35,13 @@
 #include "CoreRpcServerCommandsDefinitions.h"
 #include "BlockchainExplorer/BlockchainExplorerDataBuilder.h"
 #include "CryptoNoteCore/Core.h"
+#include "CryptoNoteCore/ICoreObserver.h"
 #include "Common/Math.h"
 #include "Rpc/RpcServerConfig.h"
 #include "Rpc/JsonRpc.h"
 #include "System/Dispatcher.h"
 #include "System/ContextGroup.h"
+#include "System/Event.h"
 #include "System/RemoteContext.h"
 
 namespace CryptoNote {
@@ -155,6 +159,14 @@ private:
   bool on_getblocktemplate_cluster(const COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::request& req, COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response& res);
   bool on_submitblock_cluster(const COMMAND_RPC_SUBMITBLOCK_CLUSTER::request& req, COMMAND_RPC_SUBMITBLOCK_CLUSTER::response& res);
 
+  bool buildClusterTemplate(
+    const CryptoPQ::DsaPublicKey& spendPub,
+    const std::string& spendPubHex,
+    uint32_t reserveSize,
+    bool fastEmpty,
+    uint32_t maxFreeReg,
+    COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response& res);
+
   void fill_block_header_response(const Block& blk, bool orphan_status, uint32_t height, const Crypto::Hash& hash, block_header_response& responce);
   void listen(const std::string address, const uint16_t port);
   void listen_ssl(const std::string address, const uint16_t port);
@@ -179,8 +191,74 @@ private:
   std::string m_cors_domain;
   std::string m_contact_info;
 
+  struct ClusterTemplateEntry {
+    std::string templateId;
+    Block block;
+    CryptoPQ::DsaPublicKey spendPub{};
+    std::string spendPubHex;
+    uint32_t reserveSize = 8;
+  };
+
+  struct ClusterTemplateCacheKey {
+    Crypto::Hash tailHash{};
+    size_t poolCount = 0;
+    std::string spendPubHex;
+    uint32_t reserveSize = 8;
+    bool fastEmpty = false;
+    uint32_t maxFreeReg = 10;
+    uint64_t timeBucket = 0;
+
+    bool operator==(const ClusterTemplateCacheKey& o) const {
+      return tailHash == o.tailHash &&
+             poolCount == o.poolCount &&
+             reserveSize == o.reserveSize &&
+             fastEmpty == o.fastEmpty &&
+             maxFreeReg == o.maxFreeReg &&
+             timeBucket == o.timeBucket &&
+             spendPubHex == o.spendPubHex;
+    }
+  };
+
+  struct LongPollHub {
+    std::atomic<bool> active{true};
+    std::vector<System::Event*> waiters; // Accessed only on m_dispatcher thread
+
+    void wakeAll() {
+      auto copy = waiters;
+      for (auto* ev : copy) {
+        ev->set();
+      }
+    }
+  };
+
+  class ClusterCoreObserver : public ICoreObserver {
+  public:
+    ClusterCoreObserver(System::Dispatcher& dispatcher, std::shared_ptr<LongPollHub> hub)
+      : m_dispatcher(dispatcher), m_hub(std::move(hub)) {}
+
+    void blockchainUpdated() override {
+      if (m_hub && m_hub->active.load(std::memory_order_acquire)) {
+        auto hub = m_hub;
+        m_dispatcher.remoteSpawn([hub]() {
+          if (hub->active.load(std::memory_order_acquire)) {
+            hub->wakeAll();
+          }
+        });
+      }
+    }
+
+  private:
+    System::Dispatcher& m_dispatcher;
+    std::shared_ptr<LongPollHub> m_hub;
+  };
+
   std::mutex m_clusterTemplatesMutex;
-  std::list<std::pair<std::string, Block>> m_clusterTemplates;
+  std::list<ClusterTemplateEntry> m_clusterTemplates;
+  bool m_hasCachedClusterResponse = false;
+  ClusterTemplateCacheKey m_cachedClusterKey{};
+  COMMAND_RPC_GETBLOCKTEMPLATE_CLUSTER::response m_cachedClusterResponse{};
+  std::shared_ptr<LongPollHub> m_longPollHub;
+  std::unique_ptr<ClusterCoreObserver> m_clusterCoreObserver;
 
 };
 

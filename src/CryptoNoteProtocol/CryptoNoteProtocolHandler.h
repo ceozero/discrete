@@ -172,6 +172,7 @@ namespace CryptoNote
 
     //----------------- i_cryptonote_protocol ----------------------------------
     virtual void relay_block(NOTIFY_NEW_BLOCK::request& arg) override;
+    void relay_block_excluding(NOTIFY_NEW_BLOCK::request& arg, const boost::uuids::uuid* excludeConnection);
     virtual void relay_transactions(NOTIFY_NEW_TRANSACTIONS::request& arg) override;
 
     //----------------------------------------------------------------------------------

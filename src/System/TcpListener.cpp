@@ -103,6 +103,9 @@ namespace System {
       throw std::runtime_error("Accept failed: " + ec.message());
     }
 
+    boost::system::error_code noDelayEc;
+    socket->set_option(boost::asio::ip::tcp::no_delay(true), noDelayEc);
+
     return TcpConnection(*dispatcher, socket);
   }
 
